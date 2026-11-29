@@ -4,6 +4,7 @@ add_library(fawkes::test_utils ALIAS test_utils)
 
 target_sources(test_utils
   PRIVATE
+    doctest_static_assert.hpp
     run_awaitable_sync.cpp
     run_awaitable_sync.hpp
 )

@@ -17,6 +17,7 @@
 
 #include "fawkes/cookie.hpp"
 #include "fawkes/mime.hpp"
+#include "fawkes/serialize_json.hpp"
 
 namespace fawkes {
 
@@ -91,6 +92,11 @@ public:
         impl_.result(status);
         impl_.set(http::field::content_type, mime::json);
         impl_.body() = std::move(data);
+    }
+
+    template<json_serializable T>
+    void json(http::status status, const T& value) {
+        json(status, serialize_json(value));
     }
 
     void add_set_cookie(const cookie& cookie) {
