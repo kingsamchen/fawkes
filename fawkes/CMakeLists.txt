@@ -23,6 +23,7 @@ target_sources(fawkes
     response.hpp
     router.cpp
     router.hpp
+    serialize_json.hpp
     server.cpp
     server.hpp
     tree.cpp
@@ -86,6 +87,7 @@ target_sources(fawkes_tests
     middlewares/cors_test.cpp
     request_context_test.cpp
     request_test.cpp
+    response_test.cpp
     router_test.cpp
     server_options_test.cpp
     server_prepare_response_test.cpp
