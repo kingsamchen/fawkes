@@ -14,6 +14,8 @@ target_sources(fawkes
     middlewares/cors.cpp
     middlewares/cors.hpp
     mime.hpp
+    multipart.cpp
+    multipart.hpp
     path_params.hpp
     query_params.hpp
     request.cpp
@@ -85,6 +87,7 @@ target_sources(fawkes_tests
 
     cookie_test.cpp
     middlewares/cors_test.cpp
+    multipart_test.cpp
     request_context_test.cpp
     request_test.cpp
     response_test.cpp
