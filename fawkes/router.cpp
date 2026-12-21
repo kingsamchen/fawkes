@@ -10,18 +10,19 @@
 
 #include <boost/beast/http/status.hpp>
 #include <boost/core/ignore_unused.hpp>
-#include <boost/json/object.hpp>
-#include <boost/json/serialize.hpp>
+
+#include "fawkes/error_response_writer.hpp"
 
 namespace fawkes {
 
 namespace {
 
-const route_handler_t default_not_found_handler = // NOLINT(bugprone-throwing-static-initialization)
-    [](request& /*req*/, response& resp) -> asio::awaitable<middleware_result> {
-    const json::object body{
-        {"error", json::object{{"message", "The requested resource was not found."}}}};
-    resp.json(http::status::not_found, json::serialize(body));
+const route_handler_t not_found_handler = // NOLINT(bugprone-throwing-static-initialization)
+    [](request& req, response& resp, const error_response_writer& err_writer)
+    -> asio::awaitable<middleware_result> {
+    const auto err = errors::route_not_found{.message = "The requested resource was not found.",
+                                             .req{req}};
+    err_writer(err, resp);
     co_return middleware_result::proceed;
 };
 
@@ -52,15 +53,16 @@ const route_handler_t* router::locate_route(request& req) const {
     return handler;
 }
 
-asio::awaitable<void> router::dispatch(request& req, response& resp) const {
+asio::awaitable<void> router::dispatch(request& req,
+                                       response& resp,
+                                       const error_response_writer& err_writer) const {
     const auto* route_handler = locate_route(req);
     if (route_handler) {
-        boost::ignore_unused(co_await base_middlewares_.run(req, resp, *route_handler));
+        boost::ignore_unused(co_await base_middlewares_.run(req, resp, *route_handler, err_writer));
         co_return;
     }
 
-    const auto& not_found = not_found_handler_ ? not_found_handler_ : default_not_found_handler;
-    boost::ignore_unused(co_await base_middlewares_.run(req, resp, not_found));
+    boost::ignore_unused(co_await base_middlewares_.run(req, resp, not_found_handler, err_writer));
     co_return;
 }
 

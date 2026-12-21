@@ -7,13 +7,16 @@
 #include <string_view>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/io_context.hpp>
+#include <boost/beast/http/field.hpp>
 #include <boost/core/ignore_unused.hpp>
 #include <doctest/doctest.h>
 
+#include "fawkes/error_response_writer.hpp"
 #include "fawkes/middleware.hpp"
 #include "fawkes/request.hpp"
 #include "fawkes/response.hpp"
@@ -73,9 +76,10 @@ TEST_CASE("Router falls back to GET route for HEAD requests") {
     router.add_route(http::verb::get, "/items/:id", tagged_handler("get"));
     auto req = make_request(http::verb::head, "/items/42");
     fawkes::response resp;
+    const fawkes::error_response_writer writer;
     asio::io_context ioc;
 
-    test_util::run_awaitable_sync(ioc, router.dispatch(req, resp));
+    test_util::run_awaitable_sync(ioc, router.dispatch(req, resp, writer));
 
     CHECK_EQ(req.params().get("id"), "42");
     CHECK_EQ(resp.status(), http::status::ok);
@@ -88,9 +92,10 @@ TEST_CASE("Router prefers HEAD route over GET fallback") {
     router.add_route(http::verb::head, "/items", tagged_handler("head"));
     auto req = make_request(http::verb::head, "/items");
     fawkes::response resp;
+    const fawkes::error_response_writer writer;
     asio::io_context ioc;
 
-    test_util::run_awaitable_sync(ioc, router.dispatch(req, resp));
+    test_util::run_awaitable_sync(ioc, router.dispatch(req, resp, writer));
 
     CHECK_EQ(resp.body(), "head");
 }
@@ -118,9 +123,10 @@ TEST_CASE("GET handler serving HEAD fallback sees HEAD method") {
         });
     auto req = make_request(http::verb::head, "/items");
     fawkes::response resp;
+    const fawkes::error_response_writer writer;
     asio::io_context ioc;
 
-    test_util::run_awaitable_sync(ioc, router.dispatch(req, resp));
+    test_util::run_awaitable_sync(ioc, router.dispatch(req, resp, writer));
 
     CHECK_EQ(seen_method, http::verb::head);
     CHECK_EQ(resp.status(), http::status::ok);
@@ -133,30 +139,47 @@ TEST_CASE("Failed HEAD match does not leave params in GET fallback") {
     router.add_route(http::verb::get, "/users/:id/settings", tagged_handler("get"));
     auto req = make_request(http::verb::head, "/users/42/settings");
     fawkes::response resp;
+    const fawkes::error_response_writer writer;
     asio::io_context ioc;
 
-    test_util::run_awaitable_sync(ioc, router.dispatch(req, resp));
+    test_util::run_awaitable_sync(ioc, router.dispatch(req, resp, writer));
 
     CHECK_EQ(resp.body(), "get");
     CHECK_EQ(req.params().get("id"), "42");
     CHECK_FALSE(req.params().try_get("head_id").has_value());
 }
 
-TEST_CASE("Router uses configured not-found handler") {
+TEST_CASE("Router writes custom 404 before global middleware post-handle") {
+    struct record_status {
+        http::status* status;
+
+        fawkes::middleware_result post_handle(fawkes::request& /*req*/,
+                                              fawkes::response& resp) const {
+            *status = resp.status();
+            return fawkes::middleware_result::proceed;
+        }
+    };
+
+    auto status_seen = http::status::unknown;
     fawkes::router router;
-    router.set_not_found_handler(
-        [](const fawkes::request& /*req*/, fawkes::response& resp)
-            -> asio::awaitable<void> {
-            resp.text(http::status::not_found, std::string{"custom not found"});
-            co_return;
-        });
+    router.use(record_status{&status_seen});
+    fawkes::error_response_writer writer;
+    writer.set_writer([](const fawkes::error_case& error, fawkes::response& resp) {
+        const auto* not_found = std::get_if<fawkes::errors::route_not_found>(&error);
+        REQUIRE(not_found != nullptr);
+        CHECK_EQ(not_found->req.get().path(), "/no/such/path");
+        CHECK_EQ(not_found->message, "The requested resource was not found.");
+        resp.text(http::status::not_found, std::string{"custom not found"});
+    });
     auto req = make_request(http::verb::get, "/no/such/path");
     fawkes::response resp;
     asio::io_context ioc;
 
-    test_util::run_awaitable_sync(ioc, router.dispatch(req, resp));
+    test_util::run_awaitable_sync(ioc, router.dispatch(req, resp, writer));
 
-    CHECK_EQ(resp.status_code(), 404U);
+    CHECK_EQ(resp.status(), http::status::not_found);
+    CHECK_EQ(status_seen, http::status::not_found);
+    CHECK_EQ(resp.header()[http::field::content_type], "text/plain");
     CHECK_EQ(resp.body(), "custom not found");
 }
 
@@ -307,7 +330,7 @@ struct m_coro_append_t {
 };
 
 fawkes::route_handler_t make_route_handler() {
-    return [](fawkes::request& /*req*/, fawkes::response& /*resp*/)
+    return [](fawkes::request&, fawkes::response&, const fawkes::error_response_writer&)
                -> asio::awaitable<fawkes::middleware_result> {
         co_return fawkes::middleware_result::proceed;
     };
@@ -318,7 +341,8 @@ fawkes::middleware_result run_middleware_chain(asio::io_context& ioc,
                                                fawkes::request& req,
                                                fawkes::response& resp) {
     const auto inner_handler = make_route_handler();
-    return test_util::run_awaitable_sync(ioc, chain.run(req, resp, inner_handler));
+    const fawkes::error_response_writer writer;
+    return test_util::run_awaitable_sync(ioc, chain.run(req, resp, inner_handler, writer));
 }
 
 struct m_trace_t {
@@ -533,7 +557,8 @@ TEST_CASE("Skip no middleware") {
     fawkes::response resp;
     auto t = std::make_tuple();
     const auto inner_handler = make_route_handler();
-    auto result = fawkes::detail::run_middlewares(t, req, resp, inner_handler);
+    const fawkes::error_response_writer writer;
+    auto result = fawkes::detail::run_middlewares(t, req, resp, inner_handler, writer);
     CHECK_EQ(test_util::run_awaitable_sync(ioc, std::move(result)),
              fawkes::middleware_result::proceed);
 }
@@ -610,8 +635,9 @@ TEST_CASE("Middleware abort unwinds all prior but skips inner") {
         });
     auto req = make_request(http::verb::get, "/items");
     fawkes::response resp;
+    const fawkes::error_response_writer writer;
 
-    test_util::run_awaitable_sync(ioc, router.dispatch(req, resp));
+    test_util::run_awaitable_sync(ioc, router.dispatch(req, resp, writer));
     // Abort is also a kind of completion.
     const std::vector<std::string> expected_trace{"G1.pre",
                                                   "G2.pre",
@@ -645,8 +671,9 @@ TEST_CASE("Middleware pre exception skips post and inner but unwinds prior") {
         });
     auto req = make_request(http::verb::get, "/items");
     fawkes::response resp;
+    const fawkes::error_response_writer writer;
 
-    CHECK_THROWS_AS(test_util::run_awaitable_sync(ioc, router.dispatch(req, resp)),
+    CHECK_THROWS_AS(test_util::run_awaitable_sync(ioc, router.dispatch(req, resp, writer)),
                     std::runtime_error);
     CHECK_EQ(resp.status(), http::status::internal_server_error);
     const std::vector<std::string> expected_trace{

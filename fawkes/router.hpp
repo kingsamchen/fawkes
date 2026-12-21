@@ -14,10 +14,11 @@
 #include <boost/asio/awaitable.hpp>
 #include <boost/beast/http/status.hpp>
 #include <boost/beast/http/verb.hpp>
-#include <boost/json/object.hpp>
-#include <boost/json/serialize.hpp>
 #include <boost/unordered/unordered_flat_map.hpp>
+#include <fmt/std.h>
+#include <spdlog/spdlog.h>
 
+#include "fawkes/error_response_writer.hpp"
 #include "fawkes/errors.hpp"
 #include "fawkes/is_asio_awaitable.hpp"
 #include "fawkes/middleware.hpp"
@@ -28,7 +29,6 @@ namespace fawkes {
 
 namespace asio = boost::asio;
 namespace http = boost::beast::http;
-namespace json = boost::json;
 
 template<typename F>
 concept is_user_handler =
@@ -55,29 +55,42 @@ public:
         // The lambda coroutine is stored and kept alive in routes.
         route_handler_t route_handler =
             [mws = std::move(middlewares), // NOLINT(*-avoid-capturing-lambda-coroutines)
-             user_handler = std::forward<H>(handler)](request& req, response& resp)
+             user_handler = std::forward<H>(handler)](request& req,
+                                                      response& resp,
+                                                      const error_response_writer& writer)
             -> asio::awaitable<middleware_result> {
             using enum middleware_result;
 
             const auto adapted_user_handler =
                 [&user_handler]( // NOLINT(*-avoid-capturing-lambda-coroutines)
-                    request& handler_req, response& handler_resp)
+                    request& handler_req,
+                    response& handler_resp,
+                    const error_response_writer& err_writer)
                 -> asio::awaitable<middleware_result> {
                 try {
                     co_await user_handler(std::as_const(handler_req), handler_resp);
                 } catch (const http_error& ex) {
                     // `http_error` is a part of the expected handler outcome, the request
                     // handling doesn't fail.
-                    json::object err{{"message", ex.what()}};
-                    if (const auto& ec = ex.error_code(); ec.has_value()) {
-                        err["code"] = *ec;
-                    }
-                    const json::object body{{"error", std::move(err)}};
-                    handler_resp.json(ex.status_code(), json::serialize(body));
+                    const auto err = errors::user_handler_error{
+                        .status = ex.status_code(),
+                        .message = ex.what(),
+                        .code = ex.error_code(),
+                        .req{handler_req},
+                    };
+                    err_writer(err, handler_resp);
+                    SPDLOG_INFO("Handled http_error for the user handler; "
+                                "status_code={} error_code={} what={}",
+                                std::to_underlying(ex.status_code()),
+                                ex.error_code(), ex.what());
                 }
                 co_return proceed;
             };
-            co_return co_await detail::run_middlewares(mws, req, resp, adapted_user_handler);
+            co_return co_await detail::run_middlewares(mws,
+                                                       req,
+                                                       resp,
+                                                       adapted_user_handler,
+                                                       writer);
         };
         routes_[verb].add_route(path, std::move(route_handler));
     }
@@ -85,7 +98,9 @@ public:
     // The path params of `req` will be updated.
     [[nodiscard]] const route_handler_t* locate_route(request& req) const;
 
-    [[nodiscard]] asio::awaitable<void> dispatch(request& req, response& resp) const;
+    [[nodiscard]] asio::awaitable<void> dispatch(request& req,
+                                                 response& resp,
+                                                 const error_response_writer& err_writer) const;
 
     // Router level middlewares, applied to all routes.
     template<is_middleware... Mws>
@@ -93,27 +108,9 @@ public:
         base_middlewares_.set(std::make_tuple(std::move(mws)...));
     }
 
-    // Use custom provided not-found handler.
-    template<is_user_handler H>
-    void set_not_found_handler(H&& handler) {
-        not_found_handler_ =
-            // NOLINTNEXTLINE(cppcoreguidelines-avoid-capturing-lambda-coroutines)
-            [h = std::forward<H>(handler)](request& req, response& resp)
-            -> asio::awaitable<middleware_result> {
-            co_await h(req, resp);
-            co_return middleware_result::proceed;
-        };
-    }
-
-    // Reset the handler.
-    void set_not_found_handler(std::nullptr_t) {
-        not_found_handler_ = nullptr;
-    }
-
 private:
     boost::unordered_flat_map<http::verb, node> routes_;
     middleware_chain base_middlewares_;
-    route_handler_t not_found_handler_;
 };
 
 static_assert(std::is_nothrow_move_constructible_v<router>);

@@ -31,6 +31,7 @@
 #include <boost/beast/http/verb.hpp>
 #include <boost/system/error_code.hpp>
 
+#include "fawkes/error_response_writer.hpp"
 #include "fawkes/io_thread_pool.hpp"
 #include "fawkes/request.hpp"
 #include "fawkes/response.hpp"
@@ -117,9 +118,11 @@ public:
         opts_ = opts;
     }
 
-    // Configure before listening; the callback must support concurrent calls.
-    void set_rejection_response_hook(std::move_only_function<void(response&) const> hook) {
-        rejection_response_hook_ = std::move(hook);
+    // Configure before calling `listen_and_serve`. The writer must support concurrent calls.
+    // Error messages and request references are valid for the duration of the call.
+    // Throws `std::invalid_argument` if `writer` is empty.
+    void set_error_response_writer(error_response_writer::writer_t writer) {
+        error_resp_writer_.set_writer(std::move(writer));
     }
 
     void listen_and_serve(const std::string& addr, std::uint16_t port);
@@ -247,7 +250,7 @@ private:
     std::stop_source stop_source_;
     asio::ip::tcp::acceptor acceptor_;
     router router_;
-    std::move_only_function<void(response&) const> rejection_response_hook_;
+    error_response_writer error_resp_writer_;
 };
 
 } // namespace fawkes
