@@ -36,8 +36,6 @@
 #include <boost/beast/http/string_body.hpp>
 #include <boost/beast/http/write.hpp>
 #include <boost/beast/version.hpp>
-#include <boost/json/object.hpp>
-#include <boost/json/serialize.hpp>
 #include <boost/system/system_error.hpp>
 #include <fmt/ostream.h>
 #include <spdlog/spdlog.h>
@@ -48,8 +46,6 @@
 #include "fawkes/response.hpp"
 
 namespace fawkes {
-
-namespace json = boost::json;
 
 namespace {
 
@@ -193,13 +189,8 @@ std::optional<http::message_generator> server::make_rejection_response(
     auto build_resp = [this,
                        version = req.version(),
                        method = req.method()](http::status status, std::string_view message) {
-        const json::object body{{"error", json::object{{"message", message}}}};
-
         response resp(version);
-        resp.json(status, json::serialize(body));
-        if (rejection_response_hook_) {
-            rejection_response_hook_(resp);
-        }
+        error_resp_writer_(errors::request_rejected{.status = status, .message = message}, resp);
         return detail::prepare_response(true, method, resp);
     };
 
@@ -429,26 +420,25 @@ asio::awaitable<http::message_generator> server::handle_request(
     const auto keep_alive = req.keep_alive();
 
     response fwk_resp(http_ver, keep_alive);
+    request fwk_req;
     try {
-        request fwk_req(std::move(req), std::move(info));
-        co_await router_.dispatch(fwk_req, fwk_resp);
+        fwk_req = request(std::move(req), std::move(info));
+        co_await router_.dispatch(fwk_req, fwk_resp, error_resp_writer_);
     } catch (const invalid_request_target& ex) {
         SPDLOG_ERROR("Invalid request target; what={} target={}", ex.what(), ex.target());
-        const json::object body{{"error", json::object{{"message", "Invalid request"}}}};
-        fwk_resp.json(http::status::bad_request, json::serialize(body));
-        if (rejection_response_hook_) {
-            rejection_response_hook_(fwk_resp);
-        }
+        const auto err = errors::request_rejected{.status = http::status::bad_request,
+                                                  .message = "Invalid request target"};
+        error_resp_writer_(err, fwk_resp);
     } catch (const std::exception& ex) {
         SPDLOG_ERROR("Unexpected exception for the request; what={}", ex.what());
-        const json::object body{
-            {"error", json::object{{"message", "Unexpected server error"}}}};
-        fwk_resp.json(http::status::internal_server_error, json::serialize(body));
+        const auto err = errors::unexpected_error{.message = "Unexpected server error",
+                                                  .req = &fwk_req};
+        error_resp_writer_(err, fwk_resp);
     } catch (...) {
         SPDLOG_ERROR("Unexpected unknown exception for the request");
-        const json::object body{
-            {"error", json::object{{"message", "Unexpected server error"}}}};
-        fwk_resp.json(http::status::internal_server_error, json::serialize(body));
+        const auto err = errors::unexpected_error{.message = "Unexpected server error",
+                                                  .req = &fwk_req};
+        error_resp_writer_(err, fwk_resp);
     }
 
     // The session closes after this response once a stop is requested; tell the peer so

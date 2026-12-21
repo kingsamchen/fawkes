@@ -19,8 +19,10 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
+#include <absl/functional/overload.h>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/deferred.hpp>
@@ -42,6 +44,7 @@
 #include <spdlog/sinks/stdout_color_sinks.h>
 #include <spdlog/spdlog.h>
 
+#include "fawkes/error_response_writer.hpp"
 #include "fawkes/errors.hpp"
 #include "fawkes/io_thread_pool.hpp"
 #include "fawkes/middleware.hpp"
@@ -68,9 +71,7 @@ DEFINE_uint32(header_limit,
 DEFINE_int32(rst_avoidance_delay_ms,
              500,
              "Rejection close delay in milliseconds");
-DEFINE_bool(rejection_hook,
-            false,
-            "Mark framework rejections with a test header");
+DEFINE_bool(override_error_response, false, "Use a custom error schema and header");
 DEFINE_uint32(hold_ms, 1000, "Duration of the asynchronous test handler");
 DEFINE_uint32(worker_threads,
               0,
@@ -79,6 +80,44 @@ DEFINE_uint32(worker_threads,
 namespace {
 
 constexpr std::string_view request_id_header = "X-Test-Request-Id";
+
+void write_test_error_response(const fawkes::error_case& error, fawkes::response& response) {
+    namespace errors = fawkes::errors;
+    const auto write = [&response](http::status status,
+                                   std::string_view type,
+                                   std::string_view message,
+                                   json::object body) {
+        body.emplace("type", type);
+        body.emplace("message", message);
+        response.json(status, json::serialize(body));
+    };
+    std::visit(
+        absl::Overload{
+            [&write](const errors::request_rejected& err) {
+                write(err.status, "request_rejected", err.message, {});
+            },
+            [&write](const errors::route_not_found& err) {
+                write(errors::route_not_found::status, "route_not_found", err.message,
+                      {{"path", err.req.get().path()}});
+            },
+            [&write](const errors::user_handler_error& err) {
+                json::object body{{"path", err.req.get().path()}};
+                if (err.code.has_value()) {
+                    body.emplace("code", *err.code);
+                }
+                write(err.status, "user_handler_error", err.message, std::move(body));
+            },
+            [&write](const errors::unexpected_error& err) {
+                json::object body;
+                if (err.req != nullptr) {
+                    body.emplace("path", err.req->path());
+                }
+                write(errors::unexpected_error::status, "unexpected_error", err.message,
+                      std::move(body));
+            }},
+        error);
+    response.header().set("X-Fawkes-Test-Error-Writer", "override");
+}
 
 // Stdout is a JSON-lines control channel; application logs go to stderr.
 void emit_event(const json::object& event) {
@@ -210,6 +249,7 @@ struct context_probe {
 
     static fawkes::middleware_result post_handle(fawkes::request& request,
                                                  fawkes::response& response) {
+        response.header().set("X-Test-Post-Status", std::to_string(response.status_code()));
         const auto marker = request.header()["X-Test-Marker"];
         const auto request_id =
             request.header()[request_id_header];
@@ -323,10 +363,8 @@ int main(int argc, char* argv[]) {
             .rst_avoidance_delay =
                 std::chrono::milliseconds(FLAGS_rst_avoidance_delay_ms),
         });
-        if (FLAGS_rejection_hook) {
-            server.set_rejection_response_hook([](fawkes::response& response) {
-                response.header().set("X-Fawkes-Test-Rejection", "applied");
-            });
+        if (FLAGS_override_error_response) {
+            server.set_error_response_writer(write_test_error_response);
         }
         asio::signal_set signals(listener_context, SIGINT, SIGTERM);
         signals.async_wait([&](const boost::system::error_code& error, int) {
@@ -371,11 +409,16 @@ int main(int argc, char* argv[]) {
             [](const fawkes::request& request,
                fawkes::response& response) -> asio::awaitable<void> {
                 response.header().set("X-Test-Handler", "executed");
-                if (request.header()["X-Test-Mode"] == "error") {
+                const auto mode = request.header()["X-Test-Mode"];
+                if (mode == "error") {
                     throw fawkes::http_error(http::status::unprocessable_entity,
                                              "Context probe failure");
                 }
-                if (request.header()["X-Test-Mode"] == "exception") {
+                if (mode == "coded_error") {
+                    throw fawkes::http_error(
+                        http::status::unprocessable_entity, 42, "Context probe failure");
+                }
+                if (mode == "exception") {
                     throw std::runtime_error(
                         fmt::format("Context probe internal failure: {}", request.body()));
                 }

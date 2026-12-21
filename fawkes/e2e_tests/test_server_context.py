@@ -25,7 +25,7 @@ class RequestContextTest(unittest.TestCase):
                     "length": len(data), "socket": connection.sock}
 
     def assert_response(self, result, original_socket, marker, request_id,
-                        body, mode):
+                        body, mode, override):
         self.assertIs(result["socket"], original_socket)
         self.assertFalse(result["closed"])
         self.assertEqual(result["headers"].get("Content-Type"),
@@ -43,15 +43,28 @@ class RequestContextTest(unittest.TestCase):
                          context_id)
         self.assertEqual(result["headers"].get("X-Test-Handler"),
                          None if mode == "abort" else "executed")
-        if mode in ("error", "exception"):
-            status = 422
-            message = "Context probe failure"
+        self.assertEqual(result["headers"].get("X-Test-Post-Status"),
+                         str(result["status"]))
+        is_error = mode in ("error", "coded_error", "exception")
+        self.assertEqual(result["headers"].get("X-Fawkes-Test-Error-Writer"),
+                         "override" if override and is_error else None)
+        if is_error:
             if mode == "exception":
                 status = 500
                 message = "Unexpected server error"
+                error_type = "unexpected_error"
+            else:
+                status = 422
+                message = "Context probe failure"
+                error_type = "user_handler_error"
             self.assertEqual(result["status"], status)
-            self.assertEqual(result["body"], {
-                "error": {"message": message}})
+            error = {"message": message}
+            if mode == "coded_error":
+                error["code"] = 42
+            if override:
+                error.update(type=error_type, path="/context")
+            self.assertEqual(result["body"],
+                             error if override else {"error": error})
         else:
             context = None
             if marker is not None:
@@ -61,8 +74,30 @@ class RequestContextTest(unittest.TestCase):
                 "marker": marker or "", "request_id": request_id or "",
                 "body": body, "context": context})
 
-    # Reused/concurrent requests, including 500 → no stale request state.
-    def test_keep_alive_and_concurrent_context_isolation(self):
+    def test_not_found_uses_default_or_override_writer(self):
+        message = "The requested resource was not found."
+        for override in (False, True):
+            with (
+                self.subTest(override=override),
+                running_server(self.server_binary,
+                               override_error_response=override) as server,
+                contextlib.closing(http.client.HTTPConnection(
+                    "127.0.0.1", server.port, timeout=5)) as connection,
+            ):
+                result = self.exchange(connection, "/missing")
+                self.assertEqual(result["status"], 404)
+                self.assertEqual(result["headers"].get("Content-Type"),
+                                 "application/json")
+                self.assertEqual(
+                    result["headers"].get("X-Fawkes-Test-Error-Writer"),
+                    "override" if override else None)
+                expected = ({"type": "route_not_found", "message": message,
+                             "path": "/missing"} if override else
+                            {"error": {"message": message}})
+                self.assertEqual(result["body"], expected)
+                self.assertFalse(result["closed"])
+
+    def test_error_writers_preserve_keep_alive_and_context_isolation(self):
         sequence = (
             ("alpha", "ok", True),
             ("bravo", "ok", True),
@@ -70,6 +105,7 @@ class RequestContextTest(unittest.TestCase):
             (None, "ok", False),
             ("bravo", "ok", True),
             ("alpha", "error", True),
+            ("bravo", "coded_error", True),
             ("bravo", "exception", True),
             (None, "ok", False),
             (None, "exception", False),
@@ -80,12 +116,13 @@ class RequestContextTest(unittest.TestCase):
             (None, "ok", True),
             ("alpha", "ok", True),
         )
-        for lanes in (1, 4):
+        for lanes, override in ((1, False), (4, False), (4, True)):
             with (
-                self.subTest(lanes=lanes),
+                self.subTest(lanes=lanes, override=override),
                 concurrent.futures.ThreadPoolExecutor(
                     max_workers=lanes) as executor,
-                running_server(self.server_binary) as server,
+                running_server(self.server_binary,
+                               override_error_response=override) as server,
                 contextlib.ExitStack() as stack,
             ):
                 connections = []
@@ -137,7 +174,8 @@ class RequestContextTest(unittest.TestCase):
                                 enumerate(pending)):
                             result = future.result(timeout=5)
                             self.assert_response(result, sockets[lane], marker,
-                                                 request_id, body, mode)
+                                                 request_id, body, mode,
+                                                 override)
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@
 #include <doctest/doctest.h>
 #include <fmt/format.h>
 
+#include "fawkes/error_response_writer.hpp"
 #include "fawkes/middleware.hpp"
 #include "fawkes/path_params.hpp"
 #include "fawkes/request.hpp"
@@ -70,7 +71,7 @@ struct fmt::formatter<fawkes::detail::param> {
 namespace {
 
 auto fake_handler() {
-    return [](const fawkes::request&, fawkes::response&)
+    return [](const fawkes::request&, fawkes::response&, const fawkes::error_response_writer&)
                -> asio::awaitable<fawkes::middleware_result> {
         co_return fawkes::middleware_result::proceed;
     };
@@ -500,7 +501,7 @@ TEST_CASE("Locate non-wild path") {
     std::string handler_path;
     for (const auto path : paths) {
         tree.add_route(path,
-                       [&handler_path, path](const auto&, auto&)
+                       [&handler_path, path](const auto&, auto&, const auto&)
                            -> asio::awaitable<fawkes::middleware_result> {
                            handler_path = path;
                            return []() -> asio::awaitable<fawkes::middleware_result> {
@@ -524,13 +525,14 @@ TEST_CASE("Locate non-wild path") {
     };
 
     fawkes::path_params params;
+    const fawkes::error_response_writer writer;
     for (const auto& req : requests) {
         const auto* handler = tree.locate(req.test_path, params);
         CHECK_EQ(handler != nullptr, req.handler_found);
         if (handler) {
             fawkes::request fake_req;
             fawkes::response fake_resp;
-            boost::ignore_unused((*handler)(fake_req, fake_resp));
+            boost::ignore_unused((*handler)(fake_req, fake_resp, writer));
             CHECK_EQ(handler_path, req.test_path);
         }
     }
@@ -558,7 +560,7 @@ TEST_CASE("Locate wildcard path") {
     std::string handler_path;
     for (const auto path : paths) {
         tree.add_route(path,
-                       [&handler_path, path](const auto&, auto&)
+                       [&handler_path, path](const auto&, auto&, const auto&)
                            -> asio::awaitable<fawkes::middleware_result> {
                            handler_path = path;
                            return []() -> asio::awaitable<fawkes::middleware_result> {
@@ -602,6 +604,7 @@ TEST_CASE("Locate wildcard path") {
          {{.key = "user", .value = "gordon"}, {.key = "project", .value = "go"}}},
     };
 
+    const fawkes::error_response_writer writer;
     for (const auto& req : requests) {
         INFO("Test path=", req.test_path);
         fawkes::path_params params;
@@ -611,7 +614,7 @@ TEST_CASE("Locate wildcard path") {
         if (handler) {
             fawkes::request fake_req;
             fawkes::response fake_resp;
-            boost::ignore_unused((*handler)(fake_req, fake_resp));
+            boost::ignore_unused((*handler)(fake_req, fake_resp, writer));
             CHECK_EQ(handler_path, req.hit_route);
         }
     }

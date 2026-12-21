@@ -18,15 +18,16 @@ from server_process import running_server
 class TransportTest(unittest.TestCase):
     server_binary = None
 
-    def assert_rejection(self, response, status, message, hook=False):
+    def assert_rejection(self, response, status, message, override=False):
         self.assertEqual(response.status, status)
-        self.assertEqual(json.loads(response.read()),
-                         {"error": {"message": message}})
+        expected = ({"type": "request_rejected", "message": message}
+                    if override else {"error": {"message": message}})
+        self.assertEqual(json.loads(response.read()), expected)
         self.assertTrue(response.getheader("Content-Type").startswith(
             "application/json"))
         self.assertTrue(response.will_close)
-        self.assertEqual(response.getheader("X-Fawkes-Test-Rejection"),
-                         "applied" if hook else None)
+        self.assertEqual(response.getheader("X-Fawkes-Test-Error-Writer"),
+                         "override" if override else None)
 
     def assert_body_boundary(self, server, limit, framing, size):
         body = b"x" * size
@@ -118,11 +119,10 @@ class TransportTest(unittest.TestCase):
                     self.assert_body_boundary(
                         server, (1 << 64) - 1, framing, 1024 * 1024 + 1)
 
-    # Header limits in initial/header/trailer reads → 431, hook, and closure.
-    def test_header_limit_rejection_hook(self):
+    def test_header_limit_uses_default_or_override_writer_and_closes(self):
         start = b"GET /ping HTTP/1.1\r\nHost: localhost\r\n"
-        for limit, hook in ((8192, False), (8192, True),
-                            (256, False), (256, True)):
+        for limit, override in ((8192, False), (8192, True),
+                                (256, False), (256, True)):
             fields = b"X-Probe: " + b"x" * limit + b"\r\n\r\n"
             cases = {
                 "combined": [start + fields],
@@ -133,10 +133,10 @@ class TransportTest(unittest.TestCase):
                              b"Transfer-Encoding: chunked\r\n\r\n",
                              b"0\r\n" + fields],
             }
-            with (self.subTest(limit=limit, hook=hook),
+            with (self.subTest(limit=limit, override=override),
                   running_server(self.server_binary,
                                  header_limit=limit,
-                                 rejection_hook=hook) as server):
+                                 override_error_response=override) as server):
                 for stage, parts in cases.items():
                     with (self.subTest(stage=stage),
                           server.connect() as connection):
@@ -147,13 +147,14 @@ class TransportTest(unittest.TestCase):
                         with http.client.HTTPResponse(connection) as response:
                             response.begin()
                             self.assert_rejection(
-                                response, 431, "Request header too large", hook)
+                                response, 431, "Request header too large",
+                                override)
                         server.expect_closed(connection)
                 self.assertEqual(server.ping(), (200, b"Pong!"))
 
-    # An oversized HEAD header → a 431 with JSON metadata and no wire body.
-    def test_header_limit_head(self):
-        with (running_server(self.server_binary, rejection_hook=True) as server,
+    def test_head_header_limit_keeps_override_metadata_and_omits_body(self):
+        with (running_server(self.server_binary,
+                             override_error_response=True) as server,
               server.connect() as connection):
             connection.sendall(
                 b"HEAD /ping HTTP/1.1\r\nHost: localhost\r\nX-Probe: " +
@@ -164,19 +165,18 @@ class TransportTest(unittest.TestCase):
                 self.assertEqual(response.read(), b"")
                 self.assertEqual(response.getheader("Content-Type"),
                                  "application/json")
-                self.assertEqual(response.getheader("X-Fawkes-Test-Rejection"),
-                                 "applied")
+                self.assertEqual(response.getheader("X-Fawkes-Test-Error-Writer"),
+                                 "override")
                 self.assertGreater(int(response.getheader("Content-Length")), 0)
                 self.assertTrue(response.will_close)
             server.expect_closed(connection)
 
-    # Invalid URL parsing before dispatch → framework 400 and optional hook.
-    def test_invalid_target_rejection_hook(self):
-        for hook in (False, True):
+    def test_invalid_target_returns_distinct_400_with_either_writer(self):
+        for override in (False, True):
             with (
-                self.subTest(hook=hook),
+                self.subTest(override=override),
                 running_server(self.server_binary,
-                               rejection_hook=hook) as server,
+                               override_error_response=override) as server,
                 server.connect() as connection,
             ):
                 connection.sendall(
@@ -185,11 +185,10 @@ class TransportTest(unittest.TestCase):
                 with http.client.HTTPResponse(connection) as response:
                     response.begin()
                     self.assert_rejection(
-                        response, 400, "Invalid request", hook)
+                        response, 400, "Invalid request target", override)
                 server.expect_closed(connection)
 
-    # Parser failures in each read stage → framework 400, hook, and closure.
-    def test_malformed_requests(self):
+    def test_malformed_requests_return_parser_400_with_either_writer(self):
         start = b"GET /ping HTTP/1.1\r\nHost: localhost\r\n"
         cases = {
             "start_line": [b"GET /ping HTTP/9.x\r\nHost: localhost\r\n\r\n"],
@@ -198,23 +197,26 @@ class TransportTest(unittest.TestCase):
             "split_header": [start, b"Bad Header\r\n\r\n"],
             "chunk_size": [start + b"Transfer-Encoding: chunked\r\n\r\nzz\r\n"],
         }
-        with running_server(self.server_binary, rejection_hook=True) as server:
-            for name, parts in cases.items():
-                with self.subTest(case=name), server.connect() as connection:
-                    for index, part in enumerate(parts):
-                        if index:
-                            # A round trip enters the follow-up header read.
-                            self.assertEqual(server.ping(), (200, b"Pong!"))
-                        connection.sendall(part)
-                    with http.client.HTTPResponse(connection) as response:
-                        response.begin()
-                        self.assert_rejection(
-                            response, 400, "Invalid request", True)
-                    server.expect_closed(connection)
-            self.assertEqual(server.ping(), (200, b"Pong!"))
+        for override in (False, True):
+            with (self.subTest(override=override),
+                  running_server(self.server_binary,
+                                 override_error_response=override) as server):
+                for name, parts in cases.items():
+                    with (self.subTest(case=name),
+                          server.connect() as connection):
+                        for index, part in enumerate(parts):
+                            if index:
+                                # Enter the follow-up header read.
+                                self.assertEqual(server.ping(), (200, b"Pong!"))
+                            connection.sendall(part)
+                        with http.client.HTTPResponse(connection) as response:
+                            response.begin()
+                            self.assert_rejection(
+                                response, 400, "Invalid request", override)
+                        server.expect_closed(connection)
+                self.assertEqual(server.ping(), (200, b"Pong!"))
 
-    # Limit failures in initial/header/body reads → the rejection hook runs.
-    def test_body_limit_rejection_hook(self):
+    def test_body_limit_uses_override_in_each_read_stage(self):
         start = b"POST /echo HTTP/1.1\r\nHost: localhost\r\n"
         cases = {
             "initial": [start + b"Content-Length: 4097\r\n\r\n"],
@@ -223,7 +225,7 @@ class TransportTest(unittest.TestCase):
                      b"1001\r\n" + b"x" * 4097 + b"\r\n0\r\n\r\n"],
         }
         with running_server(self.server_binary, body_limit=4096,
-                            rejection_hook=True) as server:
+                            override_error_response=True) as server:
             for stage, parts in cases.items():
                 with self.subTest(stage=stage), server.connect() as connection:
                     for part_index, part in enumerate(parts):

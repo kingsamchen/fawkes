@@ -19,6 +19,7 @@
 namespace fawkes {
 
 // Forward declaration for concepts.
+class error_response_writer;
 class request;
 
 enum class [[nodiscard]] middleware_result : std::uint8_t {
@@ -53,8 +54,8 @@ template<typename T>
 concept is_middleware = has_pre_handle<T> || has_coro_pre_handle<T> ||
                         has_post_handle<T> || has_coro_post_handle<T>;
 
-using route_handler_t =
-    std::move_only_function<asio::awaitable<middleware_result>(request&, response&) const>;
+using route_handler_t = std::move_only_function<asio::awaitable<middleware_result>(
+    request&, response&, const error_response_writer&) const>;
 
 namespace detail {
 
@@ -118,13 +119,14 @@ asio::awaitable<middleware_call_result> invoke_post_handle(const M& middleware,
     co_return call_result;
 }
 
-template<typename F>
+template<typename F, typename... Args>
 asio::awaitable<middleware_call_result> invoke_inner_handler(const F& inner_handler,
                                                              request& req,
-                                                             response& resp) {
+                                                             response& resp,
+                                                             const Args&... args) {
     middleware_call_result call_result;
     try {
-        call_result.result = co_await inner_handler(req, resp);
+        call_result.result = co_await inner_handler(req, resp, args...);
     } catch (...) {
         call_result.result = middleware_result::abort;
         call_result.eptr = std::current_exception();
@@ -133,14 +135,15 @@ asio::awaitable<middleware_call_result> invoke_inner_handler(const F& inner_hand
     co_return call_result;
 }
 
-template<std::size_t... I, is_middleware... Mws, typename F>
+template<std::size_t... I, is_middleware... Mws, typename F, typename... Args>
 asio::awaitable<middleware_result> run_middlewares_impl(const std::tuple<Mws...>& middlewares,
                                                         std::index_sequence<I...> /*idx_seq*/,
                                                         request& req,
                                                         response& resp,
-                                                        const F& inner_handler) {
+                                                        const F& inner_handler,
+                                                        const Args&... args) {
     if constexpr (sizeof...(Mws) == 0) {
-        const auto call_result = co_await invoke_inner_handler(inner_handler, req, resp);
+        const auto call_result = co_await invoke_inner_handler(inner_handler, req, resp, args...);
         if (call_result.eptr) {
             std::rethrow_exception(call_result.eptr);
         }
@@ -162,7 +165,7 @@ asio::awaitable<middleware_result> run_middlewares_impl(const std::tuple<Mws...>
         };
         const bool should_invoke_inner_handler = ((co_await enter.template operator()<I>()) && ...);
         if (should_invoke_inner_handler) {
-            state.absorb(co_await invoke_inner_handler(inner_handler, req, resp));
+            state.absorb(co_await invoke_inner_handler(inner_handler, req, resp, args...));
         }
 
         // Every entered middleware is unwound, even if a post handler fails.
@@ -187,13 +190,14 @@ asio::awaitable<middleware_result> run_middlewares_impl(const std::tuple<Mws...>
 // But if its pre_handle throws, its post_handle is skipped. If multiple
 // exceptions occur, only the first is preserved and rethrown, allowing an
 // exception from the user-provided route handler to take precedence.
-template<is_middleware... Mws, typename F>
+template<is_middleware... Mws, typename F, typename... Args>
 asio::awaitable<middleware_result> run_middlewares(const std::tuple<Mws...>& middlewares,
                                                    request& req,
                                                    response& resp,
-                                                   const F& inner_handler) {
+                                                   const F& inner_handler,
+                                                   const Args&... args) {
     using idx_seq_t = std::make_index_sequence<sizeof...(Mws)>;
-    return run_middlewares_impl(middlewares, idx_seq_t{}, req, resp, inner_handler);
+    return run_middlewares_impl(middlewares, idx_seq_t{}, req, resp, inner_handler, args...);
 }
 
 } // namespace detail
@@ -208,24 +212,26 @@ public:
 
         mws_runner_ = [mws = std::move(middlewares)](request& req,
                                                      response& resp,
-                                                     const route_handler_t& inner_handler)
+                                                     const route_handler_t& inner_handler,
+                                                     const error_response_writer& err_writer)
             -> asio::awaitable<middleware_result> {
-            return detail::run_middlewares(mws, req, resp, inner_handler);
+            return detail::run_middlewares(mws, req, resp, inner_handler, err_writer);
         };
     }
 
     asio::awaitable<middleware_result> run(request& req,
                                            response& resp,
-                                           const route_handler_t& inner_handler) const {
+                                           const route_handler_t& inner_handler,
+                                           const error_response_writer& err_writer) const {
         if (!mws_runner_) {
-            return inner_handler(req, resp);
+            return inner_handler(req, resp, err_writer);
         }
-        return mws_runner_(req, resp, inner_handler);
+        return mws_runner_(req, resp, inner_handler, err_writer);
     }
 
 private:
     using middleware_runner_t = std::move_only_function<asio::awaitable<middleware_result>(
-        request&, response&, const route_handler_t&) const>;
+        request&, response&, const route_handler_t&, const error_response_writer&) const>;
 
     middleware_runner_t mws_runner_;
 };

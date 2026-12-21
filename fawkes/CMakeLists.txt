@@ -6,6 +6,8 @@ target_sources(fawkes
   PRIVATE
     cookie.cpp
     cookie.hpp
+    error_response_writer.cpp
+    error_response_writer.hpp
     errors.hpp
     io_thread_pool.cpp
     io_thread_pool.hpp
@@ -45,8 +47,6 @@ target_include_directories(fawkes
 target_link_libraries(fawkes
   PRIVATE
     absl::strings
-    fmt::fmt
-    spdlog::spdlog
 
   PUBLIC
     absl::overload
@@ -55,6 +55,8 @@ target_link_libraries(fawkes
     Boost::core
     Boost::json
     Boost::url
+    fmt::fmt
+    spdlog::spdlog
     Threads::Threads
 )
 
@@ -86,6 +88,7 @@ target_sources(fawkes_tests
     test_main.cpp
 
     cookie_test.cpp
+    error_response_writer_test.cpp
     middlewares/cors_test.cpp
     multipart_test.cpp
     request_context_test.cpp
