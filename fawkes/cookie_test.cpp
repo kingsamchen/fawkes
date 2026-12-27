@@ -427,8 +427,7 @@ TEST_CASE("Applications can explicitly percent-encode cookie values") {
 TEST_CASE("Applications can explicitly Base64-encode cookie values") {
     constexpr char payload_bytes[] = "hello world;\0utf-8:\xC3\xBC!";
     const std::string_view payload(payload_bytes, sizeof(payload_bytes) - 1);
-    std::string encoded;
-    absl::Base64Escape(payload, &encoded);
+    const auto encoded = absl::Base64Escape(payload);
     CHECK(encoded.ends_with("=="));
     const fawkes::cookie cookie("key", encoded);
     http::request_header<> req_header;
